@@ -414,6 +414,55 @@ class GreenhouseStore:
             )
             self._db.commit()
 
+    def create_manual_command(
+        self, device_id: str, action: str, now: datetime | None = None
+    ) -> dict | None:
+        if not DEVICE_ID_PATTERN.fullmatch(device_id):
+            raise ValueError("invalid device_id")
+        if action not in {"watering_on", "watering_off"}:
+            raise ValueError("action must be watering_on or watering_off")
+
+        issued = now or utc_now()
+        issued_at = utc_text(issued)
+        expires_at = utc_text(issued + COMMAND_TTL)
+        command = {
+            "schema_version": 1,
+            "command_id": str(uuid.uuid4()),
+            "device_id": device_id,
+            "action": action,
+            "issued_at": issued_at,
+            "expires_at": expires_at,
+        }
+        with self._lock, self._db:
+            device = self._db.execute(
+                "SELECT 1 FROM devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            if device is None:
+                return None
+            self._db.execute(
+                "UPDATE devices SET watering_state = ?, dry_streak = 0, "
+                "updated_at = ? WHERE device_id = ?",
+                ("on" if action == "watering_on" else "off", issued_at, device_id),
+            )
+            self._db.execute(
+                """
+                INSERT INTO commands(
+                    command_id, device_id, action, status,
+                    issued_at, expires_at, payload
+                ) VALUES (?, ?, ?, 'created', ?, ?, ?)
+                """,
+                (
+                    command["command_id"],
+                    device_id,
+                    action,
+                    issued_at,
+                    expires_at,
+                    json.dumps(command, separators=(",", ":")),
+                ),
+            )
+            self._prune_history(device_id)
+        return command
+
     def pending_commands(self, now: datetime | None = None) -> list[dict]:
         current = utc_text(now)
         with self._lock:
@@ -569,6 +618,17 @@ class GreenhouseApplication:
         info = self.mqtt.publish(topic, payload, qos=qos, retain=False)
         return info.rc == mqtt.MQTT_ERR_SUCCESS
 
+    def issue_command(self, device_id: str, action: str) -> tuple[dict | None, bool]:
+        command = self.store.create_manual_command(device_id, action)
+        if command is None:
+            return None, False
+        topic = f"pzir/course/{device_id}/command"
+        payload = json.dumps(command, separators=(",", ":"))
+        published = self.publish_command(topic, payload, 1)
+        if published:
+            self.store.mark_command_sent(command["command_id"])
+        return command, published
+
     def on_connect(self, client, userdata, flags, reason_code, properties) -> None:
         if reason_code.is_failure:
             logging.error("MQTT connection failed: %s", reason_code)
@@ -606,6 +666,7 @@ class GreenhouseApplication:
 
 class DashboardHandler(BaseHTTPRequestHandler):
     store: GreenhouseStore
+    application: GreenhouseApplication
 
     def _json(self, status: int, value: object) -> None:
         body = json.dumps(value, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -618,7 +679,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlsplit(self.path)
         if parsed.path == "/":
-            body = DASHBOARD_HTML.encode("utf-8")
+            body = DASHBOARD_HTML
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -667,94 +728,60 @@ class DashboardHandler(BaseHTTPRequestHandler):
         else:
             self._json(200, {"commands": self.store.commands(device_id, limit)})
 
+    def do_POST(self) -> None:
+        parsed = urlsplit(self.path)
+        match = re.fullmatch(r"/api/devices/([^/]+)/commands", parsed.path)
+        if match is None:
+            self._json(404, {"error": "not found"})
+            return
+
+        device_id = match.group(1)
+        if not DEVICE_ID_PATTERN.fullmatch(device_id):
+            self._json(400, {"error": "invalid device_id"})
+            return
+        try:
+            content_length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self._json(400, {"error": "invalid Content-Length"})
+            return
+        if content_length <= 0:
+            self._json(400, {"error": "request body is required"})
+            return
+        if content_length > MAX_PAYLOAD_BYTES:
+            self._json(413, {"error": "request body is too large"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._json(400, {"error": "request body must be valid JSON"})
+            return
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"action"}
+            or not isinstance(payload["action"], str)
+            or payload["action"] not in {"watering_on", "watering_off"}
+        ):
+            self._json(400, {"error": "action must be watering_on or watering_off"})
+            return
+
+        command, published = self.application.issue_command(
+            device_id, payload["action"]
+        )
+        if command is None:
+            self._json(404, {"error": "unknown device"})
+        elif not published:
+            self._json(502, {
+                "error": "MQTT publish was not accepted",
+                "command_id": command["command_id"],
+            })
+        else:
+            self._json(201, {"command": command})
+
     def log_message(self, fmt: str, *args) -> None:
         logging.info("HTTP %s - %s", self.address_string(), fmt % args)
 
 
-DASHBOARD_HTML = """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Variant 2 Greenhouse</title>
-  <style>
-    body { font: 16px system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; }
-    .card { border: 1px solid #ccd3da; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
-    table { border-collapse: collapse; width: 100%; }
-    th, td { padding: .5rem; border-bottom: 1px solid #ddd; text-align: left; }
-    .muted { color: #53606d; }
-  </style>
-</head>
-<body>
-  <h1>Greenhouse soil moisture</h1>
-  <label for="device">Device: </label><select id="device"></select>
-  <section class="card">
-    <h2>Current state</h2>
-    <div id="state" class="muted">Waiting for telemetry…</div>
-  </section>
-  <section class="card">
-    <h2>Recent commands</h2>
-    <table><thead><tr><th>Issued (UTC)</th><th>Action</th><th>Status</th><th>ACK (UTC)</th><th>Command ID</th></tr></thead>
-      <tbody id="commands"></tbody></table>
-  </section>
-  <section class="card">
-    <h2>Recent telemetry</h2>
-    <table><thead><tr><th>Observed (UTC)</th><th>Moisture</th><th>Source</th><th>Event ID</th></tr></thead>
-      <tbody id="events"></tbody></table>
-  </section>
-  <script>
-    const select = document.getElementById("device");
-    const historyLimit = 10;
-    const text = (value) => value == null ? "—" : String(value);
-    async function refresh() {
-      if (!select.value) return;
-      const base = `/api/devices/${encodeURIComponent(select.value)}`;
-      const [latest, events, commands] = await Promise.all([
-        fetch(`${base}/latest`).then(r => r.ok ? r.json() : null),
-        fetch(`${base}/events?limit=${historyLimit}`).then(r => r.ok ? r.json() : {events: []}),
-        fetch(`${base}/commands?limit=${historyLimit}`).then(r => r.ok ? r.json() : {commands: []})
-      ]);
-      const e = latest && latest.latest;
-      const command = latest && latest.last_command;
-      document.getElementById("state").textContent = latest
-        ? `Moisture: ${e ? `${e.value}%` : "—"}; watering: ${latest.watering_state}; `
-          + `source: ${e ? e.source : "—"}; observed: ${e ? e.observed_at : "—"}; `
-          + `last command: ${command ? command.action + " / " + command.status : "none"}`
-          + `${command && command.ack_at ? `; ACK: ${command.ack_at}` : ""}`
-        : "No telemetry from this device yet.";
-      const eventBody = document.getElementById("events");
-      eventBody.replaceChildren();
-      for (const item of events.events) {
-        const row = eventBody.insertRow();
-        [item.observed_at, `${item.value}${item.unit}`, item.source, item.event_id]
-          .forEach(value => row.insertCell().textContent = text(value));
-      }
-      const commandBody = document.getElementById("commands");
-      commandBody.replaceChildren();
-      for (const item of commands.commands) {
-        const row = commandBody.insertRow();
-        [item.issued_at, item.action, item.status, item.ack_at, item.command_id]
-          .forEach(value => row.insertCell().textContent = text(value));
-      }
-    }
-    async function loadDevices() {
-      const result = await fetch("/api/devices").then(r => r.json());
-      select.replaceChildren();
-      for (const id of result.devices) {
-        const option = document.createElement("option");
-        option.value = id;
-        option.textContent = id;
-        select.append(option);
-      }
-      await refresh();
-    }
-    select.addEventListener("change", refresh);
-    loadDevices();
-    setInterval(refresh, 3000);
-  </script>
-</body>
-</html>
-"""
+DASHBOARD_HTML = Path(__file__).with_name("www").joinpath("index.html").read_bytes()
 
 
 def run() -> None:
@@ -787,7 +814,11 @@ def run() -> None:
     client.on_message = application.on_message
     server_class = type("GreenhouseHTTPServer", (ThreadingHTTPServer,), {})
     server_class.daemon_threads = True
-    handler_class = type("GreenhouseDashboardHandler", (DashboardHandler,), {"store": store})
+    handler_class = type(
+        "GreenhouseDashboardHandler",
+        (DashboardHandler,),
+        {"store": store, "application": application},
+    )
     server = server_class((args.http_host, args.http_port), handler_class)
     stop_expiry = threading.Event()
     mqtt_started = False

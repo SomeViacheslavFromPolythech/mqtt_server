@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Greenhouse Control</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --page: #0c1110;
+      --panel: #151d1b;
+      --panel-raised: #1b2622;
+      --border: #2a3933;
+      --text: #edf5f0;
+      --muted: #9aaca3;
+      --green: #67d69a;
+      --green-dark: #143c2a;
+      --red: #ff887e;
+      --amber: #f0c878;
+      --blue: #8bc4ff;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--page);
+      color: var(--text);
+      font: 15px/1.5 system-ui, sans-serif;
+    }
+
+    button, select { font: inherit; }
+
+    .shell { max-width: 1180px; margin: 0 auto; padding: 32px 22px 56px; }
+
+    .topbar, .section-heading, .device-row, .state-row, .control-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .topbar { margin-bottom: 26px; }
+    .brand { display: flex; align-items: center; gap: 13px; }
+    .brand-mark {
+      display: grid;
+      width: 42px;
+      height: 42px;
+      place-items: center;
+      border: 1px solid #326348;
+      border-radius: 13px;
+      background: var(--green-dark);
+      color: var(--green);
+      font-size: 21px;
+    }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 23px; letter-spacing: -.03em; }
+    h2 { font-size: 16px; }
+    .subtitle, .muted, .sync-status { color: var(--muted); }
+    .subtitle { margin-top: 3px; font-size: 13px; }
+    .sync-status { font-size: 12px; text-align: right; }
+    .sync-status.error { color: var(--red); }
+
+    .panel {
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      background: var(--panel);
+      box-shadow: 0 12px 32px #00000018;
+    }
+
+    .device-panel { padding: 20px; margin-bottom: 18px; }
+    .device-row { justify-content: flex-start; flex-wrap: wrap; }
+    .device-row label { color: var(--muted); font-size: 13px; }
+    select {
+      min-width: 230px;
+      padding: 10px 38px 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--panel-raised);
+      color: var(--text);
+    }
+
+    .state-row { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--border); }
+    .state-copy { min-width: 0; }
+    .state-label { margin-bottom: 4px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
+    .state-value { font-size: 19px; font-weight: 650; }
+    .state-details { margin-top: 4px; color: var(--muted); font-size: 13px; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 10px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--panel-raised);
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .badge::before { width: 7px; height: 7px; border-radius: 50%; background: currentColor; content: ""; }
+    .badge.on, .badge.applied { border-color: #326348; background: var(--green-dark); color: var(--green); }
+    .badge.off, .badge.expired { color: var(--muted); }
+    .badge.unknown { border-color: #604d2d; color: var(--amber); }
+    .badge.sent, .badge.created { color: var(--blue); }
+
+    .controls { padding: 20px; margin-bottom: 24px; }
+    .control-row { justify-content: flex-start; flex-wrap: wrap; margin-top: 15px; }
+    .control-copy { flex: 1 1 260px; }
+    .control-copy p { margin-top: 4px; color: var(--muted); font-size: 13px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; }
+    button {
+      min-height: 41px;
+      padding: 9px 14px;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--panel-raised);
+      color: var(--text);
+      cursor: pointer;
+      font-weight: 600;
+      transition: background .15s ease, border-color .15s ease, transform .15s ease;
+    }
+    button:hover:not(:disabled) { transform: translateY(-1px); border-color: #587366; }
+    button:focus-visible, select:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+    button:disabled { cursor: not-allowed; opacity: .48; }
+    .action-on { border-color: #326348; background: #17432f; color: #a4f0c2; }
+    .action-off { border-color: #65413d; background: #3a2422; color: #ffb5ad; }
+    .feedback { min-height: 21px; margin-top: 12px; color: var(--muted); font-size: 13px; }
+    .feedback.success { color: var(--green); }
+    .feedback.error { color: var(--red); }
+
+    .logs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .log-panel { min-width: 0; overflow: hidden; }
+    .section-heading { padding: 18px 20px; border-bottom: 1px solid var(--border); }
+    .section-heading h2 { display: flex; align-items: center; gap: 9px; }
+    .count { color: var(--muted); font-size: 12px; font-weight: 500; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th, td { padding: 11px 14px; border-bottom: 1px solid #25312c; vertical-align: middle; }
+    th {
+      color: var(--muted);
+      font-size: 10px;
+      font-weight: 650;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+    td { font-size: 12px; }
+    tbody tr:last-child td { border-bottom: 0; }
+    .mono { max-width: 150px; color: #b7c8bf; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+    .empty { padding: 28px 16px; color: var(--muted); text-align: center; }
+    .source { color: var(--muted); }
+
+    @media (max-width: 760px) {
+      .shell { padding: 22px 14px 40px; }
+      .logs { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 480px) {
+      .topbar { align-items: flex-start; }
+      .sync-status { max-width: 115px; }
+      .device-panel, .controls { padding: 16px; }
+      select { width: 100%; }
+      .device-row { align-items: flex-start; flex-direction: column; gap: 8px; }
+      .state-row { align-items: flex-start; flex-direction: column; }
+      .actions { width: 100%; }
+      .actions button { flex: 1; }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">⌁</div>
+        <div>
+          <h1>Greenhouse Control</h1>
+          <p class="subtitle">Live device status and activity</p>
+        </div>
+      </div>
+      <div id="sync-status" class="sync-status" role="status">Connecting…</div>
+    </header>
+
+    <section class="panel device-panel" aria-labelledby="device-heading">
+      <div class="device-row">
+        <label id="device-heading" for="device">Selected device</label>
+        <select id="device" disabled>
+          <option value="">Loading devices…</option>
+        </select>
+      </div>
+      <div class="state-row">
+        <div class="state-copy">
+          <p class="state-label">Watering state</p>
+          <p id="state-value" class="state-value">Waiting for device data</p>
+          <p id="state-details" class="state-details">Telemetry will appear here when available.</p>
+        </div>
+        <span id="state-badge" class="badge">No data</span>
+      </div>
+    </section>
+
+    <section class="panel controls" aria-labelledby="controls-heading">
+      <div class="control-row">
+        <div class="control-copy">
+          <h2 id="controls-heading">Manual control</h2>
+          <p>Commands are sent to the selected device and expire after 10 seconds.</p>
+        </div>
+        <div class="actions">
+          <button id="water-on" class="action-on" type="button" disabled>Start watering</button>
+          <button id="water-off" class="action-off" type="button" disabled>Stop watering</button>
+        </div>
+      </div>
+      <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="logs" aria-label="Device activity logs">
+      <article class="panel log-panel">
+        <div class="section-heading">
+          <h2>Event log <span id="event-count" class="count"></span></h2>
+          <span class="muted">Latest first</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Observed</th><th>Moisture</th><th>Source</th><th>Event ID</th></tr>
+            </thead>
+            <tbody id="events"></tbody>
+          </table>
+        </div>
+      </article>
+      <article class="panel log-panel">
+        <div class="section-heading">
+          <h2>Command log <span id="command-count" class="count"></span></h2>
+          <span class="muted">Latest first</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Issued</th><th>Action</th><th>Status</th><th>ACK</th><th>Command ID</th></tr>
+            </thead>
+            <tbody id="commands"></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <script>
+    const deviceSelect = document.getElementById("device");
+    const syncStatus = document.getElementById("sync-status");
+    const feedback = document.getElementById("feedback");
+    const onButton = document.getElementById("water-on");
+    const offButton = document.getElementById("water-off");
+    const text = (value) => value == null || value === "" ? "—" : String(value);
+    const formatTime = (value) => value ? new Date(value).toLocaleString() : "—";
+
+    async function requestJson(url, options) {
+      const response = await fetch(url, options);
+      let data = {};
+      try {
+        data = await response.json();
+      } catch {
+        data = {};
+      }
+      if (!response.ok) {
+        throw new Error(data.error || `Request failed (${response.status})`);
+      }
+      return data;
+    }
+
+    function setSyncStatus(message, isError = false) {
+      syncStatus.textContent = message;
+      syncStatus.classList.toggle("error", isError);
+    }
+
+    function addCell(row, value, className = "") {
+      const cell = row.insertCell();
+      cell.textContent = text(value);
+      if (className) cell.className = className;
+      return cell;
+    }
+
+    function renderEvents(events) {
+      const body = document.getElementById("events");
+      body.replaceChildren();
+      document.getElementById("event-count").textContent = `(${events.length})`;
+      if (!events.length) {
+        body.innerHTML = '<tr><td class="empty" colspan="4">No events recorded yet.</td></tr>';
+        return;
+      }
+      for (const event of [...events].reverse()) {
+        const row = body.insertRow();
+        addCell(row, formatTime(event.observed_at));
+        addCell(row, `${text(event.value)}${text(event.unit)}`);
+        addCell(row, event.source, "source");
+        addCell(row, event.event_id, "mono");
+      }
+    }
+
+    function renderCommands(commands) {
+      const body = document.getElementById("commands");
+      body.replaceChildren();
+      document.getElementById("command-count").textContent = `(${commands.length})`;
+      if (!commands.length) {
+        body.innerHTML = '<tr><td class="empty" colspan="5">No commands recorded yet.</td></tr>';
+        return;
+      }
+      for (const command of commands) {
+        const row = body.insertRow();
+        addCell(row, formatTime(command.issued_at));
+        addCell(
+          row,
+          command.action === "watering_on" ? "Start watering" : "Stop watering"
+        );
+        const statusCell = row.insertCell();
+        const badge = document.createElement("span");
+        badge.className = `badge ${command.status}`;
+        badge.textContent = text(command.status);
+        statusCell.append(badge);
+        addCell(row, formatTime(command.ack_at));
+        addCell(row, command.command_id, "mono");
+      }
+    }
+
+    function renderState(latest) {
+      const state = latest.watering_state;
+      const badge = document.getElementById("state-badge");
+      document.getElementById("state-value").textContent =
+        state === "on" ? "Watering is on" : "Watering is off";
+      const event = latest.latest;
+      const command = latest.last_command;
+      const details = event
+        ? `Moisture ${event.value}${event.unit} · last observed ${formatTime(event.observed_at)}`
+        : "No telemetry has been received yet.";
+      document.getElementById("state-details").textContent = command
+        ? `${details} · Last command ${command.action.replace("watering_", "")} (${command.status})`
+        : details;
+      badge.className = `badge ${state}`;
+      badge.textContent = state === "on" ? "Active" : "Idle";
+    }
+
+    async function refresh() {
+      const deviceId = deviceSelect.value;
+      if (!deviceId) return;
+      try {
+        const base = `/api/devices/${encodeURIComponent(deviceId)}`;
+        const [latest, events, commands] = await Promise.all([
+          requestJson(`${base}/latest`),
+          requestJson(`${base}/events?limit=20`),
+          requestJson(`${base}/commands?limit=20`)
+        ]);
+        if (deviceSelect.value !== deviceId) return;
+        renderState(latest);
+        renderEvents(events.events);
+        renderCommands(commands.commands);
+        setSyncStatus(`Updated ${new Date().toLocaleTimeString()}`);
+      } catch (error) {
+        setSyncStatus(error.message, true);
+      }
+    }
+
+    async function sendCommand(action) {
+      const deviceId = deviceSelect.value;
+      if (!deviceId) return;
+      onButton.disabled = true;
+      offButton.disabled = true;
+      feedback.className = "feedback";
+      feedback.textContent = "Sending command…";
+      try {
+        await requestJson(`/api/devices/${encodeURIComponent(deviceId)}/commands`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action })
+        });
+        feedback.className = "feedback success";
+        feedback.textContent = `${action === "watering_on" ? "Start" : "Stop"} command published to ${deviceId}.`;
+        await refresh();
+      } catch (error) {
+        feedback.className = "feedback error";
+        feedback.textContent = `Could not send command: ${error.message}`;
+      } finally {
+        onButton.disabled = !deviceSelect.value;
+        offButton.disabled = !deviceSelect.value;
+      }
+    }
+
+    async function loadDevices() {
+      try {
+        const result = await requestJson("/api/devices");
+        const previous = deviceSelect.value;
+        deviceSelect.replaceChildren();
+        for (const id of result.devices) {
+          const option = document.createElement("option");
+          option.value = id;
+          option.textContent = id;
+          deviceSelect.append(option);
+        }
+        if (!result.devices.length) {
+          const option = document.createElement("option");
+          option.value = "";
+          option.textContent = "No devices found";
+          deviceSelect.append(option);
+          setSyncStatus("Waiting for device telemetry");
+        } else {
+          deviceSelect.value = result.devices.includes(previous) ? previous : result.devices[0];
+          setSyncStatus("Connected");
+        }
+        deviceSelect.disabled = !result.devices.length;
+        onButton.disabled = !result.devices.length;
+        offButton.disabled = !result.devices.length;
+        await refresh();
+      } catch (error) {
+        setSyncStatus(error.message, true);
+      }
+    }
+
+    deviceSelect.addEventListener("change", () => {
+      feedback.textContent = "";
+      refresh();
+    });
+    onButton.addEventListener("click", () => sendCommand("watering_on"));
+    offButton.addEventListener("click", () => sendCommand("watering_off"));
+    loadDevices();
+    setInterval(refresh, 3000);
+    setInterval(loadDevices, 30000);
+  </script>
+</body>
+</html>

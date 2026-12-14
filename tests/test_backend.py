@@ -1,11 +1,16 @@
 from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer
 import json
 import tempfile
+import threading
 import unittest
+from urllib.request import Request, urlopen
 import uuid
 from unittest.mock import patch
 
 from greenhouse_service import (
+    DashboardHandler,
+    GreenhouseApplication,
     GreenhouseStore,
     utc_text,
     validate_ack,
@@ -155,6 +160,76 @@ class GreenhouseServiceTests(unittest.TestCase):
                                                 self.now + timedelta(minutes=1)))
         self.assertEqual(self.store.latest(self.device_id)["last_command"]["status"],
                          "applied")
+
+    def test_manual_command_is_recorded_and_updates_device_state(self):
+        self.ingest(self.make_event(50))
+        issued_at = self.now + timedelta(seconds=10)
+
+        command = self.store.create_manual_command(
+            self.device_id, "watering_on", now=issued_at
+        )
+
+        self.assertEqual(command["action"], "watering_on")
+        self.assertEqual(command["issued_at"], utc_text(issued_at))
+        self.assertEqual(
+            command["expires_at"], utc_text(issued_at + timedelta(seconds=10))
+        )
+        self.assertEqual(self.store.latest(self.device_id)["watering_state"], "on")
+        self.assertEqual(self.store.commands(self.device_id)[0]["status"], "created")
+        self.assertEqual(
+            self.store.pending_commands(issued_at + timedelta(seconds=1))[0]["command_id"],
+            command["command_id"],
+        )
+
+    def test_manual_command_rejects_invalid_action_and_unknown_device(self):
+        with self.assertRaisesRegex(ValueError, "action must be"):
+            self.store.create_manual_command(self.device_id, "water")
+        self.assertIsNone(
+            self.store.create_manual_command("unknown-device", "watering_on")
+        )
+
+    def test_dashboard_posts_command_to_selected_device(self):
+        self.ingest(self.make_event(50))
+        published = []
+        application = GreenhouseApplication(self.store, mqtt_client=None)
+        handler = type(
+            "TestDashboardHandler",
+            (DashboardHandler,),
+            {"store": self.store, "application": application},
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with patch.object(
+                application,
+                "publish_command",
+                side_effect=lambda topic, payload, qos: (
+                    published.append((topic, json.loads(payload), qos)) or True
+                ),
+            ):
+                request = Request(
+                    f"http://127.0.0.1:{server.server_port}"
+                    f"/api/devices/{self.device_id}/commands",
+                    data=json.dumps({"action": "watering_on"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(request) as response:
+                    result = json.loads(response.read())
+
+            self.assertEqual(response.status, 201)
+            self.assertEqual(published[0][0], f"pzir/course/{self.device_id}/command")
+            self.assertEqual(published[0][1]["action"], "watering_on")
+            self.assertEqual(published[0][2], 1)
+            self.assertEqual(
+                self.store.commands(self.device_id)[0]["status"], "sent"
+            )
+            self.assertEqual(result["command"]["device_id"], self.device_id)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
 
     def test_application_ack_accepts_one_second_device_clock_skew(self):
         for offset in range(3):
