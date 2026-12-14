@@ -188,6 +188,35 @@ class GreenhouseServiceTests(unittest.TestCase):
             self.store.create_manual_command("unknown-device", "watering_on")
         )
 
+    def test_retains_only_the_latest_100_measurements_per_device(self):
+        event_ids = []
+        for offset in range(101):
+            event = self.make_event(50, offset=offset)
+            event_ids.append(event["event_id"])
+            self.ingest(event)
+
+        events = self.store.events(self.device_id, limit=100)
+        self.assertEqual(len(events), 100)
+        self.assertEqual(events[0]["event_id"], event_ids[1])
+        self.assertEqual(events[-1]["event_id"], event_ids[-1])
+
+    def test_startup_trims_older_measurements_from_existing_database(self):
+        event_ids = []
+        with patch("greenhouse_service.MAX_EVENTS_PER_DEVICE", 150):
+            for offset in range(101):
+                event = self.make_event(50, offset=offset)
+                event_ids.append(event["event_id"])
+                self.ingest(event)
+
+        database_path = self.store.path
+        self.store.close()
+        self.store = GreenhouseStore(database_path)
+
+        events = self.store.events(self.device_id, limit=100)
+        self.assertEqual(len(events), 100)
+        self.assertEqual(events[0]["event_id"], event_ids[1])
+        self.assertEqual(events[-1]["event_id"], event_ids[-1])
+
     def test_dashboard_posts_command_to_selected_device(self):
         self.ingest(self.make_event(50))
         published = []

@@ -27,7 +27,7 @@ MAX_EVENT_AGE = timedelta(minutes=10)
 MAX_FUTURE_SKEW = timedelta(minutes=5)
 COMMAND_TTL = timedelta(seconds=10)
 COMMAND_CLOCK_SKEW = timedelta(seconds=5)
-MAX_EVENTS_PER_DEVICE = 5000
+MAX_EVENTS_PER_DEVICE = 100
 MAX_COMMANDS_PER_DEVICE = 100
 
 
@@ -181,6 +181,7 @@ class GreenhouseStore:
         self._db.execute("PRAGMA foreign_keys = ON")
         self._db.execute("PRAGMA journal_mode = WAL")
         self._create_schema()
+        self._prune_existing_events()
 
     def _create_schema(self) -> None:
         with self._lock:
@@ -230,7 +231,15 @@ class GreenhouseStore:
         with self._lock:
             self._db.close()
 
-    def _prune_history(self, device_id: str) -> None:
+    def _prune_existing_events(self) -> None:
+        with self._lock, self._db:
+            device_ids = self._db.execute(
+                "SELECT DISTINCT device_id FROM events"
+            ).fetchall()
+            for row in device_ids:
+                self._prune_event_history(row["device_id"])
+
+    def _prune_event_history(self, device_id: str) -> None:
         self._db.execute(
             """
             DELETE FROM events
@@ -242,6 +251,9 @@ class GreenhouseStore:
             """,
             (device_id, MAX_EVENTS_PER_DEVICE),
         )
+
+    def _prune_history(self, device_id: str) -> None:
+        self._prune_event_history(device_id)
         self._db.execute(
             """
             DELETE FROM commands
