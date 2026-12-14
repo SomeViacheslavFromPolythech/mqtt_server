@@ -45,11 +45,10 @@ class GreenhouseServiceTests(unittest.TestCase):
             "source": source,
         }
 
-    def ingest(self, event, *, topic=None, now=None, publisher=None):
+    def ingest(self, event, *, topic=None, now=None):
         return self.store.process_telemetry(
             json.dumps(event),
             topic or self.topic,
-            publish_command=publisher,
             now=now or self.now + timedelta(seconds=10),
         )
 
@@ -92,19 +91,13 @@ class GreenhouseServiceTests(unittest.TestCase):
             )
 
     def test_watering_starts_only_after_three_consecutive_dry_events(self):
-        published = []
-        publisher = lambda topic, payload, qos: published.append(
-            (topic, json.loads(payload), qos)
-        ) or True
-
-        first = self.ingest(self.make_event(29, offset=0), publisher=publisher)
-        second = self.ingest(self.make_event(20, offset=1), publisher=publisher)
-        third = self.ingest(self.make_event(10, offset=2), publisher=publisher)
+        first = self.ingest(self.make_event(29, offset=0))
+        second = self.ingest(self.make_event(20, offset=1))
+        third = self.ingest(self.make_event(10, offset=2))
 
         self.assertIsNone(first["command"])
         self.assertIsNone(second["command"])
         self.assertEqual(third["command"]["action"], "watering_on")
-        self.assertEqual(published[0][2], 1)
         self.assertEqual(self.store.latest(self.device_id)["watering_state"], "on")
 
     def test_dry_threshold_is_strict_and_non_dry_event_resets_streak(self):
@@ -125,18 +118,15 @@ class GreenhouseServiceTests(unittest.TestCase):
         self.assertEqual(self.store.latest(self.device_id)["watering_state"], "off")
 
     def test_duplicate_event_is_idempotent_and_does_not_repeat_command(self):
-        published = []
-        publisher = lambda topic, payload, qos: published.append(payload) or True
         ids = [str(uuid.uuid4()) for _ in range(3)]
         for offset, event_id in enumerate(ids):
-            self.ingest(self.make_event(20, event_id=event_id, offset=offset),
-                        publisher=publisher)
+            self.ingest(self.make_event(20, event_id=event_id, offset=offset))
         duplicate = self.make_event(20, event_id=ids[-1], offset=2)
-        result = self.ingest(duplicate, publisher=publisher)
+        result = self.ingest(duplicate)
 
         self.assertTrue(result["duplicate"])
         self.assertEqual(len(self.store.events(self.device_id)), 3)
-        self.assertEqual(len(published), 1)
+        self.assertEqual(len(self.store.commands(self.device_id)), 1)
 
     def test_application_ack_updates_command_state_once(self):
         for offset in range(3):
@@ -233,8 +223,10 @@ class GreenhouseServiceTests(unittest.TestCase):
             with patch.object(
                 application,
                 "publish_command",
-                side_effect=lambda topic, payload, qos: (
-                    published.append((topic, json.loads(payload), qos)) or True
+                side_effect=lambda command_id, device_id, payload: (
+                    published.append((command_id, device_id, json.loads(payload)))
+                    or self.store.mark_command_sent(command_id)
+                    or True
                 ),
             ):
                 request = Request(
@@ -248,9 +240,8 @@ class GreenhouseServiceTests(unittest.TestCase):
                     result = json.loads(response.read())
 
             self.assertEqual(response.status, 201)
-            self.assertEqual(published[0][0], f"pzir/course/{self.device_id}/command")
-            self.assertEqual(published[0][1]["action"], "watering_on")
-            self.assertEqual(published[0][2], 1)
+            self.assertEqual(published[0][1], self.device_id)
+            self.assertEqual(published[0][2]["action"], "watering_on")
             self.assertEqual(
                 self.store.commands(self.device_id)[0]["status"], "sent"
             )
@@ -259,6 +250,31 @@ class GreenhouseServiceTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+
+    def test_mqtt_callback_publishes_generated_command(self):
+        from types import SimpleNamespace
+
+        application = GreenhouseApplication(self.store, mqtt_client=None)
+        published = []
+        with patch.object(
+            application,
+            "publish_command",
+            side_effect=lambda command_id, device_id, payload: (
+                published.append((command_id, device_id, json.loads(payload))) or True
+            ),
+        ):
+            for offset in range(3):
+                message = SimpleNamespace(
+                    topic=self.topic,
+                    payload=json.dumps(
+                        self.make_event(20, offset=offset)
+                    ).encode(),
+                )
+                application.on_message(None, None, message)
+
+        self.assertEqual(len(published), 1)
+        self.assertEqual(published[0][1], self.device_id)
+        self.assertEqual(published[0][2]["action"], "watering_on")
 
     def test_application_ack_accepts_one_second_device_clock_skew(self):
         for offset in range(3):

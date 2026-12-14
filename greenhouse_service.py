@@ -270,7 +270,6 @@ class GreenhouseStore:
         self,
         payload: bytes | str,
         topic: str,
-        publish_command=None,
         now: datetime | None = None,
     ) -> dict:
         event = validate_telemetry(payload, topic, now)
@@ -397,24 +396,10 @@ class GreenhouseStore:
                 self._db.rollback()
                 raise
 
-        publish_error = None
-        if command is not None and publish_command is not None:
-            command_topic = f"pzir/course/{command['device_id']}/command"
-            command_payload = json.dumps(command, separators=(",", ":"))
-            try:
-                if publish_command(command_topic, command_payload, 1):
-                    self.mark_command_sent(command["command_id"])
-                else:
-                    publish_error = "MQTT publish was not accepted"
-            except Exception as exc:
-                logging.exception("Could not publish watering command")
-                publish_error = str(exc)
-
         return {
             "duplicate": False,
             "out_of_order": out_of_order,
             "command": command,
-            "publish_error": publish_error,
         }
 
     def mark_command_sent(self, command_id: str) -> None:
@@ -624,21 +609,31 @@ class GreenhouseApplication:
         self.store = store
         self.mqtt = mqtt_client
 
-    def publish_command(self, topic: str, payload: str, qos: int) -> bool:
+    def publish_command(
+        self, command_id: str, device_id: str, payload: str
+    ) -> bool:
         import paho.mqtt.client as mqtt
 
-        info = self.mqtt.publish(topic, payload, qos=qos, retain=False)
-        return info.rc == mqtt.MQTT_ERR_SUCCESS
+        topic = f"pzir/course/{device_id}/command"
+        info = self.mqtt.publish(topic, payload, qos=1, retain=False)
+        if info.rc != mqtt.MQTT_ERR_SUCCESS:
+            logging.error(
+                "MQTT publish was not accepted for command %s (status=%s)",
+                command_id,
+                info.rc,
+            )
+            return False
+        self.store.mark_command_sent(command_id)
+        return True
 
     def issue_command(self, device_id: str, action: str) -> tuple[dict | None, bool]:
         command = self.store.create_manual_command(device_id, action)
         if command is None:
             return None, False
-        topic = f"pzir/course/{device_id}/command"
         payload = json.dumps(command, separators=(",", ":"))
-        published = self.publish_command(topic, payload, 1)
-        if published:
-            self.store.mark_command_sent(command["command_id"])
+        published = self.publish_command(
+            command["command_id"], device_id, payload
+        )
         return command, published
 
     def on_connect(self, client, userdata, flags, reason_code, properties) -> None:
@@ -649,15 +644,18 @@ class GreenhouseApplication:
             [("pzir/course/+/telemetry", 1), ("pzir/course/+/ack", 1)]
         )
         for pending in self.store.pending_commands():
-            command_topic = f"pzir/course/{pending['device_id']}/command"
-            if self.publish_command(command_topic, pending["payload"], 1):
-                self.store.mark_command_sent(pending["command_id"])
+            self.publish_command(
+                pending["command_id"],
+                pending["device_id"],
+                pending["payload"],
+            )
 
     def on_message(self, client, userdata, message) -> None:
+        command = None
         try:
             if TELEMETRY_TOPIC.fullmatch(message.topic):
                 result = self.store.process_telemetry(
-                    message.payload, message.topic, self.publish_command
+                    message.payload, message.topic
                 )
                 if result["duplicate"]:
                     logging.info("Ignored duplicate event on %s", message.topic)
@@ -665,15 +663,21 @@ class GreenhouseApplication:
                     logging.warning("Stored out-of-order event without applying policy")
                 else:
                     logging.info("Accepted telemetry on %s", message.topic)
-                if result["publish_error"]:
-                    logging.error("Watering command publish failed: %s",
-                                  result["publish_error"])
+                command = result["command"]
             elif ACK_TOPIC.fullmatch(message.topic):
                 updated = self.store.process_ack(message.payload, message.topic)
                 logging.info("Accepted application ACK on %s (updated=%s)",
                              message.topic, updated)
         except ValueError as exc:
             logging.warning("Rejected MQTT message on %s: %s", message.topic, exc)
+            return
+
+        if command is not None:
+            self.publish_command(
+                command["command_id"],
+                command["device_id"],
+                json.dumps(command, separators=(",", ":")),
+            )
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
