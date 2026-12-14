@@ -110,8 +110,8 @@
     .control-copy { flex: 1 1 260px; }
     .control-copy p { margin-top: 4px; color: var(--muted); font-size: 13px; }
     select:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
-    .water-toggle { display: flex; align-items: center; gap: 12px; cursor: pointer; font-weight: 650; }
-    .water-toggle input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+    .mode-toggle { display: flex; align-items: center; gap: 12px; cursor: pointer; font-weight: 650; }
+    .mode-toggle input { position: absolute; width: 1px; height: 1px; opacity: 0; }
     .toggle-track {
       display: inline-flex;
       width: 54px;
@@ -130,10 +130,29 @@
       background: var(--muted);
       transition: transform .15s ease, background .15s ease;
     }
-    .water-toggle input:checked + .toggle-track { border-color: #326348; background: var(--green-dark); }
-    .water-toggle input:checked + .toggle-track span { transform: translateX(24px); background: var(--green); }
-    .water-toggle input:focus-visible + .toggle-track { outline: 2px solid var(--green); outline-offset: 3px; }
-    .water-toggle input:disabled + .toggle-track { cursor: not-allowed; opacity: .48; }
+    .mode-toggle input:checked + .toggle-track { border-color: #326348; background: var(--green-dark); }
+    .mode-toggle input:checked + .toggle-track span { transform: translateX(24px); background: var(--green); }
+    .mode-toggle input:focus-visible + .toggle-track { outline: 2px solid var(--green); outline-offset: 3px; }
+    .mode-toggle input:disabled + .toggle-track { cursor: not-allowed; opacity: .48; }
+    .manual-actions { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border); }
+    .manual-actions p { color: var(--muted); font-size: 13px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; }
+    button {
+      min-height: 41px;
+      padding: 9px 14px;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--panel-raised);
+      color: var(--text);
+      cursor: pointer;
+      font: inherit;
+      font-weight: 600;
+    }
+    button:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+    button:disabled { cursor: not-allowed; opacity: .48; }
+    .action-on { border-color: #326348; background: #17432f; color: #a4f0c2; }
+    .action-off { border-color: #65413d; background: #3a2422; color: #ffb5ad; }
+    [hidden] { display: none !important; }
     .feedback { min-height: 21px; margin-top: 12px; color: var(--muted); font-size: 13px; }
     .feedback.success { color: var(--green); }
     .feedback.error { color: var(--red); }
@@ -171,6 +190,9 @@
       select { width: 100%; }
       .device-row { align-items: flex-start; flex-direction: column; gap: 8px; }
       .state-row { align-items: flex-start; flex-direction: column; }
+      .manual-actions { align-items: flex-start; flex-direction: column; }
+      .actions { width: 100%; }
+      .actions button { flex: 1; }
     }
   </style>
 </head>
@@ -207,15 +229,22 @@
     <section class="panel controls" aria-labelledby="controls-heading">
       <div class="control-row">
         <div class="control-copy">
-          <h2 id="controls-heading">Manual control</h2>
-          <p>Commands are sent immediately. Automatic control remains active.</p>
+          <h2 id="controls-heading">Control mode</h2>
+          <p>Automatic follows the moisture policy. Manual pauses automatic commands.</p>
         </div>
-        <label class="water-toggle">
-          <span id="toggle-label">Off</span>
-          <input id="water-toggle" type="checkbox" role="switch" aria-label="Watering"
+        <label class="mode-toggle">
+          <span id="mode-label">Automatic</span>
+          <input id="mode-toggle" type="checkbox" role="switch" aria-label="Manual control mode"
                  aria-describedby="controls-heading" disabled>
           <span class="toggle-track" aria-hidden="true"><span></span></span>
         </label>
+      </div>
+      <div id="manual-actions" class="manual-actions" hidden>
+        <p>Manual watering controls</p>
+        <div class="actions">
+          <button id="water-on" class="action-on" type="button" disabled>Start watering</button>
+          <button id="water-off" class="action-off" type="button" disabled>Stop watering</button>
+        </div>
       </div>
       <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
     </section>
@@ -256,11 +285,14 @@
     const deviceSelect = document.getElementById("device");
     const syncStatus = document.getElementById("sync-status");
     const feedback = document.getElementById("feedback");
-    const waterToggle = document.getElementById("water-toggle");
-    const toggleLabel = document.getElementById("toggle-label");
+    const modeToggle = document.getElementById("mode-toggle");
+    const modeLabel = document.getElementById("mode-label");
+    const manualActions = document.getElementById("manual-actions");
+    const onButton = document.getElementById("water-on");
+    const offButton = document.getElementById("water-off");
     const text = (value) => value == null || value === "" ? "—" : String(value);
     const formatTime = (value) => value ? new Date(value).toLocaleString() : "—";
-    let commandInFlight = false;
+    let controlInFlight = false;
 
     async function requestJson(url, options) {
       const response = await fetch(url, options);
@@ -333,10 +365,12 @@
     function renderState(latest) {
       const state = latest.watering_state;
       const badge = document.getElementById("state-badge");
+      const manual = latest.control_mode === "manual";
       document.getElementById("state-value").textContent =
         state === "on" ? "Watering is on" : "Watering is off";
-      waterToggle.checked = state === "on";
-      toggleLabel.textContent = waterToggle.checked ? "On" : "Off";
+      modeToggle.checked = manual;
+      modeLabel.textContent = manual ? "Manual" : "Automatic";
+      manualActions.hidden = !manual;
       const event = latest.latest;
       const command = latest.last_command;
       const details = event
@@ -351,7 +385,7 @@
 
     async function refresh() {
       const deviceId = deviceSelect.value;
-      if (!deviceId || commandInFlight) return;
+      if (!deviceId || controlInFlight) return;
       try {
         const base = `/api/devices/${encodeURIComponent(deviceId)}`;
         const [latest, events, commands] = await Promise.all([
@@ -359,7 +393,7 @@
           requestJson(`${base}/events?limit=20`),
           requestJson(`${base}/commands?limit=20`)
         ]);
-        if (deviceSelect.value !== deviceId || commandInFlight) return;
+        if (deviceSelect.value !== deviceId || controlInFlight) return;
         renderState(latest);
         renderEvents(events.events);
         renderCommands(commands.commands);
@@ -369,11 +403,43 @@
       }
     }
 
+    function updateControlDisabled() {
+      const disabled = !deviceSelect.value || controlInFlight;
+      modeToggle.disabled = disabled;
+      onButton.disabled = disabled;
+      offButton.disabled = disabled;
+    }
+
+    async function setControlMode(mode) {
+      const deviceId = deviceSelect.value;
+      if (!deviceId) return;
+      controlInFlight = true;
+      updateControlDisabled();
+      feedback.className = "feedback";
+      feedback.textContent = `Switching to ${mode} mode…`;
+      try {
+        await requestJson(`/api/devices/${encodeURIComponent(deviceId)}/mode`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode })
+        });
+        feedback.className = "feedback success";
+        feedback.textContent = `Control mode set to ${mode}.`;
+      } catch (error) {
+        feedback.className = "feedback error";
+        feedback.textContent = `Could not change control mode: ${error.message}`;
+      } finally {
+        controlInFlight = false;
+        updateControlDisabled();
+        await refresh();
+      }
+    }
+
     async function sendCommand(action) {
       const deviceId = deviceSelect.value;
       if (!deviceId) return;
-      commandInFlight = true;
-      waterToggle.disabled = true;
+      controlInFlight = true;
+      updateControlDisabled();
       feedback.className = "feedback";
       feedback.textContent = "Sending command…";
       try {
@@ -388,8 +454,8 @@
         feedback.className = "feedback error";
         feedback.textContent = `Could not send command: ${error.message}`;
       } finally {
-        commandInFlight = false;
-        waterToggle.disabled = !deviceSelect.value;
+        controlInFlight = false;
+        updateControlDisabled();
         await refresh();
       }
     }
@@ -416,7 +482,7 @@
           setSyncStatus("Connected");
         }
         deviceSelect.disabled = !result.devices.length;
-        waterToggle.disabled = !result.devices.length || commandInFlight;
+        updateControlDisabled();
         await refresh();
       } catch (error) {
         setSyncStatus(error.message, true);
@@ -427,9 +493,11 @@
       feedback.textContent = "";
       refresh();
     });
-    waterToggle.addEventListener("change", () => {
-      sendCommand(waterToggle.checked ? "watering_on" : "watering_off");
+    modeToggle.addEventListener("change", () => {
+      setControlMode(modeToggle.checked ? "manual" : "automatic");
     });
+    onButton.addEventListener("click", () => sendCommand("watering_on"));
+    offButton.addEventListener("click", () => sendCommand("watering_off"));
     loadDevices();
     setInterval(refresh, 3000);
     setInterval(loadDevices, 30000);

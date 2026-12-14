@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -154,6 +155,7 @@ class GreenhouseServiceTests(unittest.TestCase):
     def test_manual_command_is_recorded_and_updates_device_state(self):
         self.ingest(self.make_event(50))
         issued_at = self.now + timedelta(seconds=10)
+        self.store.set_control_mode(self.device_id, "manual", now=issued_at)
 
         command = self.store.create_manual_command(
             self.device_id, "watering_on", now=issued_at
@@ -169,6 +171,51 @@ class GreenhouseServiceTests(unittest.TestCase):
         self.assertEqual(
             self.store.pending_commands(issued_at + timedelta(seconds=1))[0]["command_id"],
             command["command_id"],
+        )
+
+    def test_manual_mode_suppresses_automatic_policy_until_reenabled(self):
+        self.ingest(self.make_event(50))
+        self.assertTrue(self.store.set_control_mode(self.device_id, "manual"))
+
+        for offset in range(3):
+            result = self.ingest(self.make_event(20, offset=offset + 1))
+            self.assertIsNone(result["command"])
+        self.assertEqual(self.store.latest(self.device_id)["watering_state"], "off")
+
+        self.assertTrue(self.store.set_control_mode(self.device_id, "automatic"))
+        for offset in range(3, 6):
+            result = self.ingest(self.make_event(20, offset=offset))
+        self.assertEqual(result["command"]["action"], "watering_on")
+
+    def test_existing_database_defaults_new_control_mode_to_automatic(self):
+        database_path = self.store.path
+        self.store.close()
+        legacy_db = sqlite3.connect(database_path)
+        legacy_db.execute(
+            """
+            CREATE TABLE devices (
+                device_id TEXT PRIMARY KEY,
+                watering_state TEXT NOT NULL DEFAULT 'off',
+                dry_streak INTEGER NOT NULL DEFAULT 0,
+                latest_event_id TEXT,
+                latest_observed_at TEXT,
+                latest_value REAL,
+                latest_unit TEXT,
+                latest_source TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        legacy_db.execute(
+            "INSERT INTO devices(device_id, updated_at) VALUES (?, ?)",
+            (self.device_id, utc_text(self.now)),
+        )
+        legacy_db.commit()
+        legacy_db.close()
+
+        self.store = GreenhouseStore(database_path)
+        self.assertEqual(
+            self.store.latest(self.device_id)["control_mode"], "automatic"
         )
 
     def test_manual_command_rejects_invalid_action_and_unknown_device(self):
@@ -229,6 +276,16 @@ class GreenhouseServiceTests(unittest.TestCase):
                     or True
                 ),
             ):
+                mode_request = Request(
+                    f"http://127.0.0.1:{server.server_port}"
+                    f"/api/devices/{self.device_id}/mode",
+                    data=json.dumps({"mode": "manual"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(mode_request) as mode_response:
+                    mode_result = json.loads(mode_response.read())
+
                 request = Request(
                     f"http://127.0.0.1:{server.server_port}"
                     f"/api/devices/{self.device_id}/commands",
@@ -239,6 +296,8 @@ class GreenhouseServiceTests(unittest.TestCase):
                 with urlopen(request) as response:
                     result = json.loads(response.read())
 
+            self.assertEqual(mode_response.status, 200)
+            self.assertEqual(mode_result["control_mode"], "manual")
             self.assertEqual(response.status, 201)
             self.assertEqual(published[0][1], self.device_id)
             self.assertEqual(published[0][2]["action"], "watering_on")

@@ -190,6 +190,7 @@ class GreenhouseStore:
                 CREATE TABLE IF NOT EXISTS devices (
                     device_id TEXT PRIMARY KEY,
                     watering_state TEXT NOT NULL DEFAULT 'off',
+                    control_mode TEXT NOT NULL DEFAULT 'automatic',
                     dry_streak INTEGER NOT NULL DEFAULT 0,
                     latest_event_id TEXT,
                     latest_observed_at TEXT,
@@ -226,6 +227,15 @@ class GreenhouseStore:
                     ON commands(device_id, issued_at);
                 """
             )
+            device_columns = {
+                row["name"] for row in self._db.execute("PRAGMA table_info(devices)")
+            }
+            if "control_mode" not in device_columns:
+                self._db.execute(
+                    "ALTER TABLE devices ADD COLUMN control_mode "
+                    "TEXT NOT NULL DEFAULT 'automatic'"
+                )
+                self._db.commit()
 
     def close(self) -> None:
         with self._lock:
@@ -310,7 +320,8 @@ class GreenhouseStore:
 
                 state = self._db.execute(
                     """
-                    SELECT watering_state, dry_streak, latest_observed_at
+                    SELECT watering_state, control_mode, dry_streak,
+                           latest_observed_at
                     FROM devices WHERE device_id = ?
                     """,
                     (event["device_id"],),
@@ -327,17 +338,20 @@ class GreenhouseStore:
                     dry_streak = state["dry_streak"]
                     action = None
 
-                    if watering_state == "off":
-                        dry_streak = dry_streak + 1 if event["value"] < 30 else 0
-                        if dry_streak >= 3:
-                            watering_state = "on"
+                    if state["control_mode"] == "automatic":
+                        if watering_state == "off":
+                            dry_streak = dry_streak + 1 if event["value"] < 30 else 0
+                            if dry_streak >= 3:
+                                watering_state = "on"
+                                dry_streak = 0
+                                action = "watering_on"
+                        else:
                             dry_streak = 0
-                            action = "watering_on"
+                            if event["value"] > 40:
+                                watering_state = "off"
+                                action = "watering_off"
                     else:
                         dry_streak = 0
-                        if event["value"] > 40:
-                            watering_state = "off"
-                            action = "watering_off"
 
                     self._db.execute(
                         """
@@ -432,10 +446,12 @@ class GreenhouseStore:
         }
         with self._lock, self._db:
             device = self._db.execute(
-                "SELECT 1 FROM devices WHERE device_id = ?", (device_id,)
+                "SELECT control_mode FROM devices WHERE device_id = ?", (device_id,)
             ).fetchone()
             if device is None:
                 return None
+            if device["control_mode"] != "manual":
+                raise ValueError("device is in automatic mode")
             self._db.execute(
                 "UPDATE devices SET watering_state = ?, dry_streak = 0, "
                 "updated_at = ? WHERE device_id = ?",
@@ -459,6 +475,19 @@ class GreenhouseStore:
             )
             self._prune_history(device_id)
         return command
+
+    def set_control_mode(
+        self, device_id: str, mode: str, now: datetime | None = None
+    ) -> bool:
+        if mode not in {"automatic", "manual"}:
+            raise ValueError("mode must be automatic or manual")
+        with self._lock, self._db:
+            cursor = self._db.execute(
+                "UPDATE devices SET control_mode = ?, dry_streak = 0, updated_at = ? "
+                "WHERE device_id = ?",
+                (mode, utc_text(now), device_id),
+            )
+        return cursor.rowcount == 1
 
     def pending_commands(self, now: datetime | None = None) -> list[dict]:
         current = utc_text(now)
@@ -573,6 +602,7 @@ class GreenhouseStore:
         return {
             "device_id": device["device_id"],
             "watering_state": device["watering_state"],
+            "control_mode": device["control_mode"],
             "latest": dict(latest_event) if latest_event else None,
             "last_command": dict(latest_command) if latest_command else None,
         }
@@ -746,12 +776,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlsplit(self.path)
-        match = re.fullmatch(r"/api/devices/([^/]+)/commands", parsed.path)
+        match = re.fullmatch(r"/api/devices/([^/]+)/(commands|mode)", parsed.path)
         if match is None:
             self._json(404, {"error": "not found"})
             return
 
-        device_id = match.group(1)
+        device_id, resource = match.groups()
         if not DEVICE_ID_PATTERN.fullmatch(device_id):
             self._json(400, {"error": "invalid device_id"})
             return
@@ -771,6 +801,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._json(400, {"error": "request body must be valid JSON"})
             return
+        if resource == "mode":
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"mode"}
+                or not isinstance(payload["mode"], str)
+                or payload["mode"] not in {"automatic", "manual"}
+            ):
+                self._json(400, {"error": "mode must be automatic or manual"})
+                return
+            if not self.store.set_control_mode(device_id, payload["mode"]):
+                self._json(404, {"error": "unknown device"})
+                return
+            self._json(200, {
+                "device_id": device_id,
+                "control_mode": payload["mode"],
+            })
+            return
+
         if (
             not isinstance(payload, dict)
             or set(payload) != {"action"}
@@ -780,9 +828,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "action must be watering_on or watering_off"})
             return
 
-        command, published = self.application.issue_command(
-            device_id, payload["action"]
-        )
+        try:
+            command, published = self.application.issue_command(
+                device_id, payload["action"]
+            )
+        except ValueError as exc:
+            self._json(409, {"error": str(exc)})
+            return
         if command is None:
             self._json(404, {"error": "unknown device"})
         elif not published:
