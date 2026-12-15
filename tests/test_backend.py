@@ -2,11 +2,13 @@ from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 import json
 import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
 from urllib.request import Request, urlopen
 import uuid
+from types import ModuleType
 from unittest.mock import patch
 
 from greenhouse_service import (
@@ -188,8 +190,7 @@ class GreenhouseServiceTests(unittest.TestCase):
         self.assertEqual(result["command"]["action"], "watering_on")
 
     def test_existing_database_defaults_new_control_mode_to_automatic(self):
-        database_path = self.store.path
-        self.store.close()
+        database_path = f"{self.temp_dir.name}/legacy.sqlite3"
         legacy_db = sqlite3.connect(database_path)
         legacy_db.execute(
             """
@@ -217,6 +218,50 @@ class GreenhouseServiceTests(unittest.TestCase):
         self.assertEqual(
             self.store.latest(self.device_id)["control_mode"], "automatic"
         )
+
+    def test_command_publish_uses_qos_2(self):
+        from types import SimpleNamespace
+
+        self.ingest(self.make_event(50))
+        self.store.set_control_mode(self.device_id, "manual")
+        command = self.store.create_manual_command(
+            self.device_id, "watering_on"
+        )
+        publishes = []
+
+        class FakeMqttClient:
+            def publish(self, topic, payload, qos, retain):
+                publishes.append((topic, json.loads(payload), qos, retain))
+                return SimpleNamespace(rc=0)
+
+        application = GreenhouseApplication(self.store, FakeMqttClient())
+        paho_module = ModuleType("paho")
+        paho_mqtt_module = ModuleType("paho.mqtt")
+        paho_client_module = ModuleType("paho.mqtt.client")
+        paho_client_module.MQTT_ERR_SUCCESS = 0
+        paho_module.mqtt = paho_mqtt_module
+        paho_mqtt_module.client = paho_client_module
+        with patch.dict(sys.modules, {
+            "paho": paho_module,
+            "paho.mqtt": paho_mqtt_module,
+            "paho.mqtt.client": paho_client_module,
+        }):
+            self.assertTrue(application.publish_command(
+                command["command_id"],
+                self.device_id,
+                json.dumps(command, separators=(",", ":")),
+            ))
+
+        self.assertEqual(
+            publishes,
+            [(
+                f"pzir/course/{self.device_id}/command",
+                command,
+                2,
+                False,
+            )],
+        )
+        self.assertEqual(self.store.commands(self.device_id)[0]["status"], "sent")
 
     def test_manual_command_rejects_invalid_action_and_unknown_device(self):
         with self.assertRaisesRegex(ValueError, "action must be"):

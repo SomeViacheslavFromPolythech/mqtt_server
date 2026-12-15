@@ -645,7 +645,7 @@ class GreenhouseApplication:
         import paho.mqtt.client as mqtt
 
         topic = f"pzir/course/{device_id}/command"
-        info = self.mqtt.publish(topic, payload, qos=1, retain=False)
+        info = self.mqtt.publish(topic, payload, qos=2, retain=False)
         if info.rc != mqtt.MQTT_ERR_SUCCESS:
             logging.error(
                 "MQTT publish was not accepted for command %s (status=%s)",
